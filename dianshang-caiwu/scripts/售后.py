@@ -22,6 +22,8 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import 摸底联动  # noqa: E402
+
 ACTIONS = frozenset({
     "仅退款", "退货入库", "退货损坏", "退货运费", "换货退回", "取消未发货",
 })
@@ -1303,6 +1305,15 @@ def _summarize_posting(result):
     }
 
 
+def _assess_for_write(client, action, data):
+    try:
+        result = 摸底联动.assess(client, action, data)
+    except 摸底联动.摸底读取错误 as exc:
+        raise ValueError(摸底联动.read_failure_text(read_only=False)) from exc
+    摸底联动.show(result, sys.stderr)
+    return result
+
+
 def execute(client, action, data, digest):
     po, posting = _deps()
     if not isinstance(digest, str) or not digest.strip():
@@ -1324,6 +1335,9 @@ def execute(client, action, data, digest):
             }
         if p["摘要"] != digest.strip():
             raise ValueError("摘要不一致，预演结果已过期，请重新预演")
+        assessment = _assess_for_write(client, action, data)
+        if 摸底联动.blocked(assessment):
+            raise ValueError("已登记未决事项阻断相关动作，未写入")
         _verify_targets_before(client, p["操作"])
         posting_result = None
         if p["需过账"]:
@@ -1454,6 +1468,7 @@ def main(argv=None, client=None):
         if parsed["confirm"] is not None:
             result = execute(client, action, data, parsed["confirm"])
         else:
+            assessment = _assess_for_write(client, action, data)
             p = plan(client, action, data)
             result = {
                 "状态": "预演",
@@ -1467,6 +1482,10 @@ def main(argv=None, client=None):
                 "售后事件": p["售后事件"],
                 "过账摘要": p["过账摘要"],
             }
+            if 摸底联动.blocked(assessment):
+                result.pop("摘要", None)
+                result.pop("过账摘要", None)
+                result["摸底阻断"] = list(assessment["阻断"])
         po = _deps()[0]
         print(po.redact_identifiers(json.dumps(result, ensure_ascii=False, indent=2)))
         return 0

@@ -24,6 +24,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import 账本接口 as api  # noqa: E402
+import 摸底联动  # noqa: E402
 
 MODULE_NAMES = ("账目", "进销", "运营", "仓配")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -353,7 +354,7 @@ def _counts_text(steps):
     return f"共 {len(steps)} 项（新增 {counts['新增']}、修改 {counts['修改']}、删除 {counts['删除']}）"
 
 
-def _print_plan_summary(desc, steps, digest, needs_post):
+def _print_plan_summary(desc, steps, digest, needs_post, *, show_digest=True):
     print("说明：")
     if isinstance(desc, str):
         text = desc if desc else "（无）"
@@ -364,7 +365,10 @@ def _print_plan_summary(desc, steps, digest, needs_post):
         print(api.redact_identifiers(json.dumps(
             desc, ensure_ascii=False, indent=2, sort_keys=True)))
     print(f"操作：{_counts_text(steps)}")
-    print(f"摘要：{digest}")
+    if show_digest:
+        print(f"摘要：{digest}")
+    else:
+        print("摘要：已阻断，不提供可执行摘要")
     print(f"需过账：{'是' if needs_post else '否'}")
 
 
@@ -825,6 +829,19 @@ def _run_check(client):
     return 0
 
 
+def _assess_for_action(client, action, data, *, read_only):
+    try:
+        result = 摸底联动.assess(client, action, data)
+    except 摸底联动.摸底读取错误 as exc:
+        text = 摸底联动.read_failure_text(read_only=read_only)
+        if read_only:
+            摸底联动.show_failure(text, sys.stdout)
+            return None
+        raise ValueError(text) from exc
+    摸底联动.show(result, sys.stdout)
+    return result
+
+
 def _run_action(args, client_factory, modules, state_dir):
     action = args.动作
     if action == "检查":
@@ -832,7 +849,9 @@ def _run_action(args, client_factory, modules, state_dir):
                 or args.file is not None or args.dry_run
                 or args.confirm is not None or args.yes):
             raise ValueError("检查 不接受业务参数或确认参数")
-        return _run_check(_make_client(client_factory))
+        client = _make_client(client_factory)
+        _assess_for_action(client, "检查", None, read_only=True)
+        return _run_check(client)
 
     if args.dry_run and args.confirm is not None:
         raise ValueError("--dry-run 与 --确认 不能同时使用")
@@ -876,16 +895,28 @@ def _run_action(args, client_factory, modules, state_dir):
         desc = plan["说明"]
         steps = plan["操作"]
         needs_post = plan["需过账"]
+        write_related = bool(steps) or bool(needs_post)
+        assessment = _assess_for_action(
+            client, action, data, read_only=not write_related)
+        blocked = bool(write_related and 摸底联动.blocked(assessment))
         delete_count = sum(1 for step in steps if step["动作"] == "删除")
         if steps:
             _preflight(client, steps)
-            _print_plan_summary(desc, steps, digest, needs_post)
-            print("状态：预演，未写入。确认无误后使用同参数加 --确认 <摘要> 执行。")
-            if delete_count:
-                print("提示：本次包含删除操作，执行时还必须加 --yes；删除前值会在执行确认时留存。")
+            _print_plan_summary(desc, steps, digest, needs_post,
+                                show_digest=not blocked)
+            if blocked:
+                print("状态：预演（已登记未决事项阻断相关动作），未写入；不提供可执行摘要。")
+            else:
+                print("状态：预演，未写入。确认无误后使用同参数加 --确认 <摘要> 执行。")
+                if delete_count:
+                    print("提示：本次包含删除操作，执行时还必须加 --yes；删除前值会在执行确认时留存。")
         else:
-            _print_plan_summary(desc, steps, digest, needs_post)
-            print("状态：只读或 0 项操作，不执行写入；--确认 不适用。")
+            _print_plan_summary(desc, steps, digest, needs_post,
+                                show_digest=not blocked)
+            if blocked:
+                print("状态：只读或 0 项操作（含阻断提示），不执行写入；不提供可执行摘要。")
+            else:
+                print("状态：只读或 0 项操作，不执行写入；--确认 不适用。")
         return 0
 
     work_dir = Path(state_dir) if state_dir is not None else _default_state_dir()
@@ -904,6 +935,9 @@ def _run_action(args, client_factory, modules, state_dir):
             raise ValueError("本次包含删除操作，确认执行必须同时加 --yes")
         if args.yes and not delete_count:
             raise ValueError("本次没有删除操作，--yes 不适用")
+        assessment = _assess_for_action(client, action, data, read_only=False)
+        if 摸底联动.blocked(assessment):
+            raise ValueError("已登记未决事项阻断相关动作，未写入")
         pre = _preflight(client, steps)
         receipt = {
             "摘要": digest,

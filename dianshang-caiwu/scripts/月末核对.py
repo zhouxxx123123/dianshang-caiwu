@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import posting  # noqa: E402
+import 摸底联动  # noqa: E402
 
 ORDER_FIELDS = ["订单ID", "发货状态", "支付时间"]
 LINE_FIELDS = [
@@ -750,19 +751,30 @@ def build_parser():
     return parser
 
 
+def _assess_readonly(client, until):
+    data = {"截至": until} if until else None
+    try:
+        result = 摸底联动.assess(client, "月末核对", data)
+    except 摸底联动.摸底读取错误:
+        摸底联动.show_failure(摸底联动.read_failure_text(read_only=True), sys.stderr)
+        return None
+    摸底联动.show(result, sys.stderr)
+    return result
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        client = posting.Client()
+        _assess_readonly(client, args.until)
         if args.command == "包装":
-            client = posting.Client()
             orders = client.list("订单", ORDER_FIELDS)
             lines = client.list("订单行", LINE_FIELDS)
             actual_by_month = parse_actual_entries(_load_input(args.actual))
             result = build_packaging_report(
                 orders, lines, actual_by_month, until=args.until)
         else:
-            client = posting.Client()
             orders = client.list("订单", ORDER_FIELDS)
             lines = client.list("订单行", LINE_FIELDS)
             monthly = client.list("月度经营", MONTHLY_FIELDS)

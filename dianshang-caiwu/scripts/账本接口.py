@@ -455,6 +455,9 @@ DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 RECORD_RE = re.compile(r"^rec[A-Za-z0-9_-]+$")
 CODE_RE = re.compile(r"^[^\s@]+$")
+# 业务摸底记录专属追加前缀；只允许该前缀 + 24 位小写十六进制事件编号写入系统设置。
+BRIEFING_SETTING_PREFIX = "经营摸底事件.v1:"
+_BRIEFING_ITEM_RE = re.compile(r"^经营摸底事件\.v1:[0-9a-f]{24}$")
 
 DEFAULT_LARK_CANDIDATES = (
     os.path.expanduser("~/.npm-global/bin/lark-cli"),
@@ -960,6 +963,161 @@ class Client(post_io.Client):
         if not isinstance(rid, str) or not RECORD_RE.fullmatch(rid):
             raise RuntimeError("创建记录未返回有效 record_id")
         return rid
+
+    def append_briefing_event(self, setting_item, value):
+        """专属追加：只允许系统设置中业务摸底前缀+事件编号的行，绝不更新旧行。
+
+        写前由 摸底记录 复用严格事件校验、当前绑定身份/账本指纹与只读计划比对；
+        写后读回核对。真实身份由本方法触发的 gate_call 核验，不信任 payload 自报。
+        """
+        if not isinstance(setting_item, str) or not _BRIEFING_ITEM_RE.fullmatch(setting_item):
+            raise ValueError("只允许追加业务摸底专属设置项")
+        if not isinstance(value, str) or not value or len(value) > 4096:
+            raise ValueError("业务摸底事件文本非法")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("业务摸底事件文本含非法控制字符")
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            raise ValueError("业务摸底事件必须是 JSON 文本") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("业务摸底事件必须是 JSON 对象")
+        try:
+            import 摸底记录 as _briefing
+        except Exception:  # noqa: BLE001
+            raise RuntimeError("无法加载业务摸底校验模块，已拒绝追加") from None
+        info = _briefing.verify_append_event(self, setting_item, value)
+        if info["existing"]:
+            rid = info.get("record_id")
+            if isinstance(rid, str) and RECORD_RE.fullmatch(rid):
+                return rid
+            raise RuntimeError("相同事件已存在，但未取得原记录标识")
+        event = info["event"]
+        actor = info["actor"]
+        ledger = info["ledger"]
+        tid = table_id("系统设置")
+        body = {"fields": ["设置项", "值"], "rows": [[setting_item, value]]}
+        payload = self._call([
+            "base", "+record-batch-create", "--base-token", self.base_token,
+            "--table-id", tid, "--json", json.dumps(body, ensure_ascii=False),
+        ])
+        data = payload.get("data") or {}
+        ids = data.get("record_id_list") or []
+        rid = ids[0] if ids else None
+        if not rid:
+            records = data.get("records") or []
+            if records and isinstance(records[0], dict):
+                rid = records[0].get("record_id") or records[0].get("id")
+        if not isinstance(rid, str) or not RECORD_RE.fullmatch(rid):
+            raise RuntimeError("创建记录未返回有效 record_id")
+        _briefing.verify_after_append(self, event, actor, ledger)
+        return rid
+
+    def briefing_record_metadata(self, record_ids):
+        """业务摸底专属记录的只读官方元数据（创建人/最后编辑人/时间）。
+
+        固定走绑定的 系统设置 表 records/batch_get，只读且不改全局门禁；
+        调用前重新核验当前登录身份与绑定一致，响应必须在本方法内完整校验。
+        """
+        if not isinstance(record_ids, (list, tuple)) or not record_ids:
+            raise ValueError("记录编号列表非法")
+        ids = []
+        seen = set()
+        for rid in record_ids:
+            if not isinstance(rid, str) or not RECORD_RE.fullmatch(rid):
+                raise ValueError("记录编号非法")
+            if rid not in seen:
+                seen.add(rid)
+                ids.append(rid)
+        if not ids:
+            raise ValueError("记录编号列表非法")
+        binding = _binding.load_binding()
+        if self.base_token != binding["base_token"] or self.base_token != bound_base_token():
+            raise RuntimeError("目标账本与本机绑定不一致，已停止读取记录元数据")
+        tid = table_id("系统设置")
+        if tid != binding["tables"].get("系统设置"):
+            raise RuntimeError("系统设置表与本机绑定不一致，已停止读取记录元数据")
+        import 账本接入
+        try:
+            identity = 账本接入.verified_user_identity(self._lark_cli)
+        except 账本接入.LedgerError as exc:
+            raise RuntimeError(str(exc)) from exc
+        except Exception:  # noqa: BLE001
+            raise RuntimeError("身份核验失败，已停止读取记录元数据") from None
+        if any(identity.get(key) != binding.get(key)
+               for key in _binding.IDENTITY_KEYS):
+            raise RuntimeError("当前身份与本机绑定不一致，已停止读取记录元数据")
+        path = "/open-apis/bitable/v1/apps/%s/tables/%s/records/batch_get" % (
+            self.base_token, tid)
+        out = {}
+        for start in range(0, len(ids), 100):
+            chunk = ids[start:start + 100]
+            body = {"record_ids": chunk, "user_id_type": "open_id",
+                    "automatic_fields": True}
+            args = ["api", "POST", path, "--data", canonical_json(body)]
+            try:
+                payload = 账本接入.execute_lark(self._lark_cli, args, write=False)
+            except 账本接入.LedgerError as exc:
+                raise RuntimeError(str(exc)) from exc
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise RuntimeError("记录元数据返回结构非法")
+            forbidden = data.get("forbidden_record_ids", [])
+            absent = data.get("absent_record_ids", [])
+            if not isinstance(forbidden, list) or not isinstance(absent, list):
+                raise RuntimeError("记录元数据不可见清单结构非法")
+            if forbidden or absent:
+                raise RuntimeError("专属记录元数据不可见或不存在，已停止")
+            records = data.get("records")
+            if not isinstance(records, list) or len(records) != len(chunk):
+                raise RuntimeError("记录元数据返回条数与请求不符")
+            got = set()
+            for record in records:
+                if not isinstance(record, dict):
+                    raise RuntimeError("记录元数据行结构非法")
+                rid = record.get("record_id")
+                if rid not in chunk or rid in got:
+                    raise RuntimeError("记录元数据与请求记录不一致")
+                got.add(rid)
+                fields = record.get("fields")
+                if not isinstance(fields, dict):
+                    raise RuntimeError("记录元数据缺少字段内容")
+                setting = fields.get("设置项")
+                if isinstance(setting, list):
+                    if not all(isinstance(seg, dict) and isinstance(
+                            seg.get("text"), str) for seg in setting):
+                        raise RuntimeError("记录元数据设置项格式非法")
+                    setting = "".join(seg["text"] for seg in setting)
+                elif isinstance(setting, dict):
+                    setting = setting.get("text")
+                if not isinstance(setting, str) or not _BRIEFING_ITEM_RE.fullmatch(setting):
+                    raise RuntimeError("只允许查询业务摸底专属记录元数据")
+                if "值" not in fields:
+                    raise RuntimeError("记录元数据缺少事件内容")
+                created_by = record.get("created_by")
+                last_modified_by = record.get("last_modified_by")
+                if not isinstance(created_by, dict) or not isinstance(
+                        created_by.get("id"), str) or not created_by["id"].strip():
+                    raise RuntimeError("记录元数据缺少创建人")
+                if not isinstance(last_modified_by, dict) or not isinstance(
+                        last_modified_by.get("id"), str) or not last_modified_by["id"].strip():
+                    raise RuntimeError("记录元数据缺少最后编辑人")
+                created_time = record.get("created_time")
+                modified_time = record.get("last_modified_time")
+                if (type(created_time) is not int or created_time <= 0
+                        or type(modified_time) is not int
+                        or modified_time < created_time):
+                    raise RuntimeError("记录元数据时间非法")
+                out[rid] = {
+                    "created_by_id": created_by["id"],
+                    "last_modified_by_id": last_modified_by["id"],
+                    "created_time": created_time,
+                    "last_modified_time": modified_time,
+                    "fields": fields,
+                }
+            if got != set(chunk):
+                raise RuntimeError("记录元数据与请求记录不一致")
+        return out
 
     def update(self, table, record_id, fields):
         name = table_name(table)

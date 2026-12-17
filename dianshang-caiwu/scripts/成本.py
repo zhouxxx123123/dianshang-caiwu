@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import 成本来源  # noqa: E402
+import 摸底联动  # noqa: E402
 
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -156,11 +157,35 @@ def run_trial(event_path, until=None):
     }
 
 
+def _assess_data(until):
+    return {"截至": until} if until else None
+
+
+def _assess_readonly(client, action, until):
+    try:
+        result = 摸底联动.assess(client, action, _assess_data(until))
+    except 摸底联动.摸底读取错误:
+        摸底联动.show_failure(摸底联动.read_failure_text(read_only=True), sys.stderr)
+        return None
+    摸底联动.show(result, sys.stderr)
+    return result
+
+
+def _assess_write(client, action, until):
+    try:
+        result = 摸底联动.assess(client, action, _assess_data(until))
+    except 摸底联动.摸底读取错误 as exc:
+        raise ValueError(摸底联动.read_failure_text(read_only=False)) from exc
+    摸底联动.show(result, sys.stderr)
+    return result
+
+
 def run_reconcile(extra_path=None, until=None):
     import fifo
     import posting
 
     client = posting.Client()
+    _assess_readonly(client, "成本对账", until)
     extra = load_events(extra_path) if extra_path else []
     built = _select_built(
         成本来源.build_events(client, extra_events=extra, fifo_module=fifo), until)
@@ -208,6 +233,7 @@ def run_preview(extra_path=None, until=None):
     import posting
 
     client = posting.Client()
+    assessment = _assess_write(client, "成本预演", until)
     extra = load_events(extra_path) if extra_path else []
     built = _select_built(
         成本来源.build_events(client, extra_events=extra, fifo_module=fifo), until)
@@ -227,6 +253,9 @@ def run_preview(extra_path=None, until=None):
     report["new_events"] = len(built["new_events"])
     report["issues"] = built["issues"]
     report["notices"] = built["notices"]
+    if 摸底联动.blocked(assessment):
+        report.pop("digest", None)
+        report["摸底阻断"] = list(assessment["阻断"])
     return report
 
 
@@ -275,6 +304,9 @@ def run_apply(extra_path=None, until=None, digest=None):
     import posting
 
     client = posting.Client()
+    assessment = _assess_write(client, "成本过账", until)
+    if 摸底联动.blocked(assessment):
+        raise ValueError("已登记未决事项阻断相关动作，未写入")
     extra = load_events(extra_path) if extra_path else []
     built = _select_built(
         成本来源.build_events(client, extra_events=extra, fifo_module=fifo), until)
@@ -293,6 +325,9 @@ def run_apply(extra_path=None, until=None, digest=None):
         if plan.get("digest") != digest:
             raise ValueError("摘要与重新预演不一致，请重新预演后再确认过账")
         _confirm_adjustments(built, plan, digest)
+    assessment = _assess_write(client, "成本过账", until)
+    if 摸底联动.blocked(assessment):
+        raise ValueError("已登记未决事项阻断相关动作，未写入")
     return posting.apply(client, built["events"], digest)
 
 
