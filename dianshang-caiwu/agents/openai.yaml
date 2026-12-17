@@ -1,0 +1,6 @@
+interface:
+  display_name: "电商财务"
+  short_description: "电商经营账助手：安装引导、日常记账、查账、成本与经营核对"
+  default_prompt: "请先用 $dianshang-caiwu 检查安装，再用中文帮我记电商账。"
+policy:
+  allow_implicit_invocation: true
