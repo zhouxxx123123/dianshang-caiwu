@@ -1,6 +1,6 @@
 #!/bin/sh
 # 电商财务技能安装脚本（macOS / Linux）
-# 用法：curl -fsSL https://raw.githubusercontent.com/zhouxxx123123/dianshang-caiwu/v1.0.0/install.sh | sh
+# 用法：curl -fsSL https://raw.githubusercontent.com/zhouxxx123123/dianshang-caiwu/main/install.sh | sh
 # 说明：仅在底部 main 中执行；所有逻辑封装在函数内。
 
 main() {
@@ -15,7 +15,7 @@ main() {
     exit 1
   fi
   if [ "$status" -eq 1 ]; then
-    log "已安装：$TARGET（未改动）"
+    log "已安装：${TARGET}（未改动）"
     print_next_step
     exit 0
   fi
@@ -285,7 +285,7 @@ recheck_before_move() {
     exit 1
   fi
   if [ "$status" -eq 1 ]; then
-    log "已安装：$TARGET（未改动）"
+    log "已安装：${TARGET}（未改动）"
     print_next_step
     exit 0
   fi

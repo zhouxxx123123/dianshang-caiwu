@@ -3,7 +3,7 @@
 只支持 macOS 和 Linux。安装到 `~/.agents/skills/dianshang-caiwu`，在终端执行这一条命令：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zhouxxx123123/dianshang-caiwu/v1.0.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zhouxxx123123/dianshang-caiwu/main/install.sh | sh
 ```
 
 安装后打开 Codex 新会话，直接说：
